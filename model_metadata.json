@@ -1,0 +1,16 @@
+{
+  "model_version": "v1.0.0",
+  "algorithm": "StandardScaler + IsolationForest",
+  "contamination": 0.05,
+  "n_estimators": 150,
+  "features": [
+    "latency_ms",
+    "payload_kb",
+    "retry_count",
+    "cpu_util_pct",
+    "status_code"
+  ],
+  "training_samples": 5000,
+  "f1_score": 1.0,
+  "trained_at_utc": "2026-12-05T10:03:34.322275+00:00"
+}
