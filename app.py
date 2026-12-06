@@ -1,15 +1,17 @@
 import json
 import os
+import random
 from fastapi import FastAPI, HTTPException, status
 from pydantic import BaseModel, Field
 import redis
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 STREAM_NAME = "telemetry_stream"
+DLQ_STREAM = "dlq:failed_alerts"
 
 app = FastAPI(
     title="Cloud-Native Distributed Event Ingestion & Real-Time Anomaly Detection Pipeline",
-    version="1.0.0"
+    version="1.1.0"
 )
 
 redis_client = redis.from_url(REDIS_URL, decode_responses=True)
@@ -42,7 +44,7 @@ def get_model_info():
 
 @app.post("/ingest", status_code=status.HTTP_202_ACCEPTED)
 def ingest_telemetry(event: TelemetryEvent):
-    # 1. Idempotency Check: Redis SETNX with 24-hour TTL prevents duplicate event processing
+    # 1. Redis SETNX idempotency guard (24-hour TTL)
     idempotency_key = f"idemp:{event.event_id}"
     is_new = redis_client.set(idempotency_key, "1", nx=True, ex=86400)
 
@@ -54,10 +56,12 @@ def ingest_telemetry(event: TelemetryEvent):
             "message": "Event already ingested; idempotency preserved."
         }
 
-    # 2. Publish event to Redis Stream (at-least-once delivery for consumer groups)
+    # 2. Publish to Redis Stream with approximate MAXLEN cap to prevent OOM
     stream_id = redis_client.xadd(
         STREAM_NAME,
-        {"payload": event.model_dump_json()}
+        {"payload": event.model_dump_json()},
+        maxlen=100000,
+        approximate=True
     )
     redis_client.incr("metrics:total_ingested")
 
@@ -65,4 +69,33 @@ def ingest_telemetry(event: TelemetryEvent):
         "status": "queued",
         "event_id": event.event_id,
         "stream_id": stream_id
+    }
+
+@app.post("/remediate")
+def trigger_remediation(alert: dict):
+    """Simulates a downstream self-healing remediation webhook with a 25% transient failure rate."""
+    if random.random() < 0.25:
+        raise HTTPException(
+            status_code=503,
+            detail="Downstream remediation orchestrator temporarily unavailable"
+        )
+    redis_client.incr("metrics:remediations_succeeded")
+    return {
+        "status": "remediated",
+        "event_id": alert.get("event_id"),
+        "action": f"Auto-restarted pod for {alert.get('service_name')}"
+    }
+
+@app.get("/dlq")
+def inspect_dead_letter_queue(limit: int = 20):
+    """Inspect failed anomaly alerts routed to the Dead-Letter Stream after 3 failed retries."""
+    entries = redis_client.xrevrange(DLQ_STREAM, count=limit)
+    failed_items = [
+        {"dlq_id": entry_id, **fields}
+        for entry_id, fields in entries
+    ]
+    return {
+        "dlq_stream": DLQ_STREAM,
+        "total_in_dlq": redis_client.xlen(DLQ_STREAM),
+        "recent_failures": failed_items
     }
